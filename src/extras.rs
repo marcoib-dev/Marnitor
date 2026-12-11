@@ -240,17 +240,65 @@ pub fn storage(admin: bool) -> Storage {
     }
 }
 
+/// Archivos que están solo en la nube (OneDrive): no ocupan disco.
+const CLOUD_ONLY: u32 = 0x1000 /* OFFLINE */ | 0x400000 /* RECALL_ON_DATA_ACCESS */;
+
+/// Lo que ocupa en disco una entrada: si es carpeta, todo su contenido.
+fn entry_size(m: &std::fs::Metadata, path: &Path) -> u64 {
+    let attrs = m.file_attributes();
+    if attrs & REPARSE_POINT != 0 && attrs & CLOUD_ONLY == 0 {
+        // enlace o acceso a otra carpeta: no se sigue
+        0
+    } else if m.is_dir() {
+        folder_size(path)
+    } else if attrs & CLOUD_ONLY != 0 {
+        0
+    } else {
+        m.len()
+    }
+}
+
 /// Tamaño total de una carpeta, sin seguir enlaces.
 pub fn folder_size(dir: &Path) -> u64 {
-    let mut total = 0;
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Ok(m) = entry.metadata() else { continue };
-        if m.file_attributes() & REPARSE_POINT != 0 {
-            continue;
-        }
-        total += if m.is_dir() { folder_size(&entry.path()) } else { m.len() };
-    }
-    total
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some(entry_size(&e.metadata().ok()?, &e.path())))
+        .sum()
+}
+
+/// Carpeta personal del usuario: el punto de partida de "Carpetas grandes".
+pub fn home_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("USERPROFILE")?))
+}
+
+pub struct Entry {
+    pub name: String,
+    pub bytes: u64,
+    pub dir: bool,
+}
+
+/// Lo que hay dentro de `dir`, de lo que más ocupa a lo que menos (hasta 200).
+pub fn folder_children(dir: &Path) -> Vec<Entry> {
+    let mut v: Vec<Entry> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            let link = m.file_attributes() & REPARSE_POINT != 0 && m.file_attributes() & CLOUD_ONLY == 0;
+            Some(Entry {
+                name: e.file_name().to_string_lossy().into_owned(),
+                bytes: entry_size(&m, &e.path()),
+                dir: m.is_dir() && !link,
+            })
+        })
+        .filter(|e| e.bytes > 0)
+        .collect();
+    v.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    v.truncate(200);
+    v
 }
 
 // ---------- Temporales ----------
@@ -351,9 +399,11 @@ mod tests {
         println!("papelera: {:?}", s.bin);
         println!("descargas: {:?}", s.downloads);
         let mut meter = crate::sys::ProcMeter::default();
-        meter.sample(5);
+        meter.sample();
         std::thread::sleep(Duration::from_secs(2));
-        for p in meter.sample(5).by_cpu {
+        let mut all = meter.sample();
+        all.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+        for p in all.iter().take(5) {
             println!("cpu {:>5.1}%  {}", p.cpu, p.name);
         }
     }

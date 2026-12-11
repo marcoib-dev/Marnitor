@@ -52,6 +52,9 @@ pub enum Page {
     Summary,
     Programs,
     Storage,
+    /// "Carpetas grandes", se entra desde Almacenamiento
+    Folders,
+    Network,
     Startup,
     Assistant,
     Settings,
@@ -75,6 +78,11 @@ pub enum Action {
     /// carpeta o dirección para abrir con el Explorador
     Open(&'static str),
     OpenDownloads,
+    /// entrar a la carpeta número n de la lista
+    FolderOpen(usize),
+    FolderUp,
+    /// abrir en el Explorador la carpeta que se está viendo
+    Explore,
     Quit,
 }
 

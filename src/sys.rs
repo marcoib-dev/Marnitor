@@ -113,15 +113,10 @@ pub struct Program {
     pub bytes: u64,
     /// porcentaje de toda la CPU desde la medición anterior
     pub cpu: f32,
+    /// cantidad de procesos con este nombre
+    pub count: u32,
     /// false en componentes de Windows: no se ofrece cerrarlos
     pub closable: bool,
-}
-
-/// Los programas que más memoria y más CPU usan, sumando todos sus procesos.
-#[derive(Default)]
-pub struct Programs {
-    pub by_ram: Vec<Program>,
-    pub by_cpu: Vec<Program>,
 }
 
 fn filetime(f: FILETIME) -> u64 {
@@ -139,7 +134,8 @@ pub struct ProcMeter {
 }
 
 impl ProcMeter {
-    pub fn sample(&mut self, n: usize) -> Programs {
+    /// Todos los programas, ordenados por memoria.
+    pub fn sample(&mut self) -> Vec<Program> {
         let now = std::time::Instant::now();
         let elapsed = self.last.map(|t| now - t);
         self.last = Some(now);
@@ -154,8 +150,8 @@ impl ProcMeter {
 
         let prev = &self.prev;
         let mut times = HashMap::with_capacity(prev.len());
-        // nombre -> (memoria, tiempo de CPU en el intervalo, un pid)
-        let mut map: HashMap<String, (u64, u64, u32)> = HashMap::new();
+        // nombre -> (memoria, tiempo de CPU en el intervalo, un pid, procesos)
+        let mut map: HashMap<String, (u64, u64, u32, u32)> = HashMap::new();
         for_each_process(|pid, _, name| unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
@@ -172,31 +168,26 @@ impl ProcMeter {
             // un proceso nuevo no tiene con qué compararse: cuenta desde la próxima
             let delta = prev.get(&pid).map_or(0, |&p| cpu_time.saturating_sub(p));
             times.insert(pid, cpu_time);
-            let e = map.entry(name).or_insert((0, 0, pid));
+            let e = map.entry(name).or_insert((0, 0, pid, 0));
             e.0 += c.WorkingSetSize as u64;
             e.1 += delta;
+            e.3 += 1;
         });
         self.prev = times;
 
         let fresh = self.fresh && span > 0.0;
-        let mut all: Vec<(String, u64, f32, u32)> = map
+        let mut all: Vec<Program> = map
             .into_iter()
-            .map(|(name, (bytes, t, pid))| {
-                let cpu = if fresh { (t as f64 * 100.0 / span).min(100.0) as f32 } else { 0.0 };
-                (name, bytes, cpu, pid)
+            .map(|(name, (bytes, t, pid, count))| Program {
+                cpu: if fresh { (t as f64 * 100.0 / span).min(100.0) as f32 } else { 0.0 },
+                closable: crate::apps::closable(pid, &name),
+                name,
+                bytes,
+                count,
             })
             .collect();
-        let program = |(name, bytes, cpu, pid): &(String, u64, f32, u32)| Program {
-            closable: crate::apps::closable(*pid, name),
-            name: name.clone(),
-            bytes: *bytes,
-            cpu: *cpu,
-        };
-        all.sort_by(|a, b| b.1.cmp(&a.1));
-        let by_ram = all.iter().take(n).map(program).collect();
-        all.sort_by(|a, b| b.2.total_cmp(&a.2));
-        let by_cpu = all.iter().take(n).map(program).collect();
-        Programs { by_ram, by_cpu }
+        all.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        all
     }
 }
 

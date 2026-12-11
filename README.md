@@ -14,8 +14,9 @@
 | Sección | Para qué sirve |
 |---|---|
 | **Resumen** | Uso de CPU y RAM con el programa que más consume de cada uno, temperatura (con la máxima de 2 minutos), historial de 2 minutos, batería (desgaste y ciclos), disco, botones **Liberar RAM** y **Pedir consejos**. Las tarjetas de CPU, Memoria y Disco llevan a su detalle |
-| **Programas** | Los 9 que más memoria o más procesador usan (dos pestañas), con botón para cerrarlos |
-| **Almacenamiento** | Espacio de cada disco; limpiar temporales (del usuario y de Windows), vaciar la papelera, abrir Descargas y el Sensor de almacenamiento de Windows |
+| **Programas** | Todos los programas abiertos, ordenados por memoria o por procesador (dos pestañas), con buscador, cantidad de procesos y botón para cerrarlos |
+| **Red** | Velocidad de bajada y subida (también en Mbps), datos desde que se conectó, gráfico de 2 minutos y programas con conexiones abiertas |
+| **Almacenamiento** | Espacio de cada disco; limpiar temporales (del usuario y de Windows), vaciar la papelera, abrir Descargas, **Carpetas grandes** (qué ocupa lugar en tu carpeta de usuario, entrando carpeta por carpeta) y el Sensor de almacenamiento de Windows |
 | **Inicio** | Activar o desactivar lo que arranca con Windows |
 | **Asistente IA** | Preguntas a DeepSeek sobre el estado actual del equipo |
 | **Ajustes** | Arranque con Windows, temperatura, clave de la IA y salida |
@@ -89,11 +90,16 @@ Al entrar calcula, en segundo plano, cuánto ocupa cada cosa. Todo pide confirma
 - **Temporales de Windows:** lo mismo en `C:\Windows\Temp`. Solo como administrador.
 - **Papelera de reciclaje:** la vacía en todos los discos.
 - **Descargas:** solo muestra cuánto ocupa y abre la carpeta; Marnitor nunca borra tus archivos.
+- **Carpetas grandes:** muestra qué ocupa más dentro de tu carpeta de usuario. Un clic en una carpeta muestra lo que tiene adentro; **Volver** sube un nivel. No borra nada. Los archivos de OneDrive que están solo en la nube no se cuentan, porque no ocupan disco.
 - **Más opciones de Windows:** abre el Sensor de almacenamiento, que limpia actualizaciones viejas y otros archivos del sistema.
 
 ### CPU por programa
 
-Se calcula comparando el tiempo de procesador de cada proceso entre dos mediciones, como el Administrador de tareas. El porcentaje es sobre el total del equipo (todos los núcleos). En la pestaña **Procesador** se actualiza cada 2 segundos; en el resto, cada 10.
+Se calcula comparando el tiempo de procesador de cada proceso entre dos mediciones, como el Administrador de tareas. El porcentaje es sobre el total del equipo (todos los núcleos). En la pantalla **Programas** se actualiza cada 2 segundos; en el resto, cada 10. La lista muestra todos los programas: se recorre con la rueda del mouse y se filtra con el buscador.
+
+### Red
+
+La velocidad sale de los contadores de las placas de red físicas (Wi-Fi y cable), los mismos que usa el Administrador de tareas. Windows no informa cuánto consume cada programa sin herramientas pesadas, así que la lista muestra cuántas conexiones abiertas a internet tiene cada uno.
 
 ### Asistente IA
 

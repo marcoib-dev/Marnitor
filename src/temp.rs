@@ -115,4 +115,25 @@ mod tests {
         println!("con carga {:?} C", s.read());
         load.into_iter().for_each(|t| t.join().unwrap());
     }
+
+    /// Diagnóstico manual (como administrador): anota temperatura y uso de CPU
+    /// cada 5 s durante una hora en %LOCALAPPDATA%\Temp\marnitor_temp.csv.
+    #[test]
+    #[ignore]
+    fn registro() {
+        use std::io::Write;
+        let s = super::CpuSensor::open().expect("no se pudo abrir el sensor");
+        let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Temp\\marnitor_temp.csv");
+        let mut f = std::fs::File::create(path).unwrap();
+        let mut cpu = crate::sys::CpuMeter::default();
+        cpu.sample();
+        let start = std::time::Instant::now();
+        writeln!(f, "segundos,temperatura,cpu").unwrap();
+        while start.elapsed().as_secs() < 3600 {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let t = s.read().map_or(String::new(), |t| t.to_string());
+            writeln!(f, "{},{t},{:.0}", start.elapsed().as_secs(), cpu.sample()).unwrap();
+            f.flush().unwrap();
+        }
+    }
 }

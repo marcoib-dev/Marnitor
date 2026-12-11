@@ -4,6 +4,7 @@
 mod ai;
 mod apps;
 mod extras;
+mod net;
 mod sys;
 mod temp;
 mod tray;
@@ -39,6 +40,7 @@ const WM_CLEAN_DONE: u32 = WM_APP + 5;
 const WM_SHOWME: u32 = WM_APP + 6;
 const WM_STORAGE_DONE: u32 = WM_APP + 7;
 const WM_BIN_DONE: u32 = WM_APP + 8;
+const WM_FOLDER_DONE: u32 = WM_APP + 9;
 const TIMER: usize = 1;
 const INTERVAL_MS: u32 = 2000;
 
@@ -74,7 +76,19 @@ struct App {
     ram: sys::Ram,
     gpus: Vec<sys::Gpu>,
     proc_meter: sys::ProcMeter,
-    procs: sys::Programs,
+    /// todos los programas, ordenados por memoria
+    procs: Vec<sys::Program>,
+    /// texto del buscador de Programas, en minúsculas
+    search: String,
+    search_box: isize,
+    net_meter: net::NetMeter,
+    net: Option<net::Rate>,
+    down_history: Vec<f32>,
+    up_history: Vec<f32>,
+    connected: Vec<(String, u32)>,
+    /// carpeta que se ve en "Carpetas grandes" y su contenido (None mientras se calcula)
+    folder: std::path::PathBuf,
+    folder_items: Option<Vec<extras::Entry>>,
     /// la lista de Programas va ordenada por CPU en vez de memoria
     by_cpu: bool,
     temp_history: Vec<f32>,
@@ -117,7 +131,13 @@ impl App {
         // en Programas cada 2 s; si la medición anterior es vieja, se repite enseguida
         let programs = self.page == Page::Programs || !self.proc_meter.fresh;
         if visible && (self.ticks % 5 == 0 || programs) {
-            self.procs = self.proc_meter.sample(views::PROGRAM_ROWS);
+            self.procs = self.proc_meter.sample();
+        }
+        if visible {
+            self.net = self.net_meter.sample();
+        }
+        if visible && self.page == Page::Network {
+            self.connected = net::connected_programs();
         }
         if self.ticks == 0 || (visible && self.gpus.iter().any(|g| g.temp.is_some())) {
             self.gpus = sys::gpus();
@@ -128,6 +148,8 @@ impl App {
             (&mut self.cpu_history, Some(self.cpu)),
             (&mut self.ram_history, Some(self.ram.percent())),
             (&mut self.temp_history, temp),
+            (&mut self.down_history, self.net.map(|n| n.down as f32)),
+            (&mut self.up_history, self.net.map(|n| n.up as f32)),
         ];
         for (history, value) in series {
             let Some(value) = value else { continue };
@@ -201,16 +223,45 @@ impl App {
             s += &format!("Batería: {}% ({ac}{wear})\n", b.percent);
         }
         s += "Programas que más memoria usan:\n";
-        for p in self.procs.by_ram.iter().take(5) {
+        for p in self.procs.iter().take(5) {
             s += &format!("- {}: {:.0} MB\n", p.name, p.bytes as f64 / 1048576.0);
         }
         if self.proc_meter.fresh {
             s += "Programas que más CPU usan (% del total):\n";
-            for p in self.procs.by_cpu.iter().take(5).filter(|p| p.cpu >= 0.5) {
+            for p in self.by_cpu_list().into_iter().take(5).filter(|p| p.cpu >= 0.5) {
                 s += &format!("- {}: {:.0}%\n", p.name, p.cpu);
             }
         }
+        if let Some(n) = self.net {
+            s += &format!("Red: bajando {}/s, subiendo {}/s\n", views::size(n.down as u64), views::size(n.up as u64));
+        }
         s
+    }
+
+    fn by_cpu_list(&self) -> Vec<&sys::Program> {
+        let mut v: Vec<_> = self.procs.iter().collect();
+        v.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+        v
+    }
+
+    /// Lo que muestra la pantalla Programas: filtrado por el buscador y ordenado según la pestaña.
+    fn program_list(&self) -> Vec<&sys::Program> {
+        let mut v = if self.by_cpu { self.by_cpu_list() } else { self.procs.iter().collect() };
+        if !self.search.is_empty() {
+            v.retain(|p| p.name.to_lowercase().contains(&self.search));
+        }
+        v
+    }
+
+    /// Cuántas filas tiene la lista que se está viendo y cuántas entran.
+    fn list_size(&self) -> (usize, usize) {
+        match self.page {
+            Page::Startup => (self.startup.len(), views::STARTUP_ROWS),
+            Page::Programs => (self.program_list().len(), views::PROGRAM_ROWS),
+            Page::Folders => (self.folder_items.as_ref().map_or(0, |v| v.len()), views::FOLDER_ROWS),
+            Page::Network => (self.connected.len(), views::NET_ROWS),
+            _ => (0, 0),
+        }
     }
 }
 
@@ -259,11 +310,37 @@ unsafe fn append_chat(who: &str, msg: &str) {
     sync_controls();
 }
 
-/// Muestra los controles nativos solo en la pantalla del asistente.
+/// Muestra los cuadros de texto solo en su pantalla (asistente o Programas).
 unsafe fn sync_controls() {
-    let (log, input, visible, empty) = with(|a| (a.log, a.input, a.page == Page::Assistant, a.chat_empty));
-    ShowWindow(log as HWND, if visible && !empty { SW_SHOW } else { SW_HIDE });
-    ShowWindow(input as HWND, if visible { SW_SHOW } else { SW_HIDE });
+    let (log, input, search, page, empty) = with(|a| (a.log, a.input, a.search_box, a.page, a.chat_empty));
+    let show = |on: bool| if on { SW_SHOW } else { SW_HIDE };
+    ShowWindow(log as HWND, show(page == Page::Assistant && !empty));
+    ShowWindow(input as HWND, show(page == Page::Assistant));
+    ShowWindow(search as HWND, show(page == Page::Programs));
+}
+
+/// Calcula en otro hilo qué ocupa cada cosa dentro de `dir`.
+unsafe fn scan_folder(hwnd: HWND, dir: std::path::PathBuf) {
+    with(|a| {
+        a.folder = dir.clone();
+        a.folder_items = None;
+        a.scroll = 0;
+        a.hover = None;
+    });
+    background(hwnd, WM_FOLDER_DONE, move || {
+        let items = extras::folder_children(&dir);
+        (dir, items)
+    });
+    redraw(hwnd);
+}
+
+/// Sube una carpeta; desde la carpeta personal vuelve a Almacenamiento.
+unsafe fn folder_up(hwnd: HWND) {
+    let (current, home) = with(|a| (a.folder.clone(), extras::home_dir()));
+    match current.parent() {
+        Some(parent) if Some(&current) != home.as_ref() => scan_folder(hwnd, parent.to_path_buf()),
+        _ => go(hwnd, Page::Storage),
+    }
 }
 
 unsafe fn go(hwnd: HWND, page: Page) {
@@ -271,8 +348,12 @@ unsafe fn go(hwnd: HWND, page: Page) {
     let startup = (page == Page::Startup).then(apps::startup_list);
     let autostart = (page == Page::Settings).then(apps::autostart_enabled);
     let has_key = matches!(page, Page::Assistant | Page::Settings).then(|| ai::load_key().is_some());
+    let connected = (page == Page::Network).then(net::connected_programs);
     let input = with(|a| {
         a.page = page;
+        if let Some(list) = connected {
+            a.connected = list;
+        }
         a.hover = None;
         a.scroll = 0;
         if let Some(list) = startup {
@@ -288,8 +369,14 @@ unsafe fn go(hwnd: HWND, page: Page) {
     });
     sync_controls();
     SetFocus(if page == Page::Assistant { input as HWND } else { hwnd });
-    if page == Page::Storage {
-        scan_storage(hwnd);
+    match page {
+        Page::Storage => scan_storage(hwnd),
+        Page::Folders => {
+            if let Some(home) = extras::home_dir() {
+                scan_folder(hwnd, home);
+            }
+        }
+        _ => {}
     }
     redraw(hwnd);
 }
@@ -320,6 +407,20 @@ unsafe fn perform(hwnd: HWND, action: Action) {
         }
         Action::Clean(folder) => clean_temp(hwnd, folder),
         Action::EmptyBin => empty_bin(hwnd),
+        Action::FolderOpen(i) => {
+            let dir = with(|a| {
+                let item = a.folder_items.as_ref()?.get(i)?;
+                item.dir.then(|| a.folder.join(&item.name))
+            });
+            if let Some(dir) = dir {
+                scan_folder(hwnd, dir);
+            }
+        }
+        Action::FolderUp => folder_up(hwnd),
+        Action::Explore => {
+            let dir = with(|a| a.folder.clone());
+            sys::open(&dir.to_string_lossy());
+        }
         Action::Open(target) => sys::open(target),
         Action::OpenDownloads => {
             if let Some(d) = extras::downloads_dir() {
@@ -571,6 +672,10 @@ unsafe fn create_controls(hwnd: HWND) {
     SendMessageW(input, 0x00C5 /* EM_SETLIMITTEXT */, 2000, 0);
     let cue = wide("Escribí tu pregunta…");
     SendMessageW(input, 0x1501 /* EM_SETCUEBANNER */, 1, cue.as_ptr() as isize);
+    let search = edit(ES_AUTOHSCROLL as u32, views::SEARCH_INPUT);
+    SendMessageW(search, 0x00C5 /* EM_SETLIMITTEXT */, 60, 0);
+    let cue = wide("Buscar programa…");
+    SendMessageW(search, 0x1501 /* EM_SETCUEBANNER */, 1, cue.as_ptr() as isize);
     // barra de desplazamiento oscura
     if let Some(f) = sys::dll_fn("uxtheme.dll", b"SetWindowTheme\0") {
         let theme: unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32 = std::mem::transmute(f);
@@ -579,6 +684,7 @@ unsafe fn create_controls(hwnd: HWND) {
     with(|a| {
         a.log = log as isize;
         a.input = input as isize;
+        a.search_box = search as isize;
         a.fonts = fonts;
         a.chat_empty = true;
         a.admin = temp::is_admin();
@@ -682,8 +788,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_MOUSEWHEEL => {
             let down = ((wp >> 16) as i16) < 0;
             with(|a| {
-                let max = a.startup.len().saturating_sub(views::STARTUP_ROWS);
+                let (len, rows) = a.list_size();
+                let max = len.saturating_sub(rows);
                 a.scroll = if down { (a.scroll + 1).min(max) } else { a.scroll.saturating_sub(1) };
+                a.hover = None;
+            });
+            redraw(hwnd);
+        }
+        // se escribió en el buscador de Programas
+        WM_COMMAND if (wp >> 16) as u32 == EN_CHANGE && lp == with(|a| a.search_box) => {
+            let mut buf = [0u16; 64];
+            let n = GetWindowTextW(lp as HWND, buf.as_mut_ptr(), buf.len() as i32);
+            let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]).trim().to_lowercase();
+            with(|a| {
+                a.search = text;
+                a.scroll = 0;
+            });
+            redraw(hwnd);
+        }
+        WM_FOLDER_DONE => {
+            let (dir, items) = *Box::from_raw(lp as *mut (std::path::PathBuf, Vec<extras::Entry>));
+            // si mientras tanto se entró a otra carpeta, este resultado ya no sirve
+            with(|a| {
+                if a.folder == dir {
+                    a.folder_items = Some(items);
+                }
             });
             redraw(hwnd);
         }

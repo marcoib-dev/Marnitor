@@ -16,8 +16,13 @@ const W: i32 = WIDTH - SIDEBAR - 48;
 pub const CHAT_LOG: Area = (X + 14, 134, W - 28, 372);
 pub const CHAT_INPUT: Area = (X + 16, 544, W - 148, 22);
 
+// Buscador de la pantalla Programas
+pub const SEARCH_INPUT: Area = (X + W - 238, 91, 226, 22);
+
 pub const STARTUP_ROWS: usize = 8;
 pub const PROGRAM_ROWS: usize = 9;
+pub const FOLDER_ROWS: usize = 9;
+pub const NET_ROWS: usize = 5;
 
 fn level(pct: f32) -> u32 {
     if pct >= 85.0 {
@@ -58,6 +63,8 @@ pub fn draw(c: &mut Canvas, a: &App) {
         Page::Summary => summary(c, a),
         Page::Programs => programs(c, a),
         Page::Storage => storage(c, a),
+        Page::Folders => folders(c, a),
+        Page::Network => network(c, a),
         Page::Startup => startup(c, a),
         Page::Assistant => assistant(c, a),
         Page::Settings => settings(c, a),
@@ -79,6 +86,7 @@ fn sidebar(c: &mut Canvas, a: &App) {
     let items = [
         (Page::Summary, "\u{E80F}", "Resumen"),
         (Page::Programs, "\u{E71D}", "Programas"),
+        (Page::Network, "\u{E774}", "Red"),
         (Page::Storage, "\u{EDA2}", "Almacenamiento"),
         (Page::Startup, "\u{E7E8}", "Inicio"),
         (Page::Assistant, "\u{E8BD}", "Asistente IA"),
@@ -87,7 +95,8 @@ fn sidebar(c: &mut Canvas, a: &App) {
     for (i, (page, icon, label)) in items.into_iter().enumerate() {
         let area = (12, 82 + i as i32 * 46, SIDEBAR - 24, 40);
         let hover = c.clickable(area, Action::Go(page));
-        let active = a.page == page;
+        // "Carpetas grandes" es parte de Almacenamiento
+        let active = a.page == page || (a.page == Page::Folders && page == Page::Storage);
         if active || hover {
             c.rect(area, 10, if active { RAISED } else { CARD });
         }
@@ -158,7 +167,7 @@ fn summary(c: &mut Canvas, a: &App) {
     let third = X + 2 * (w + 12);
 
     // el programa que más consume, debajo de cada indicador
-    let cpu_top = match a.procs.by_cpu.first() {
+    let cpu_top = match a.by_cpu_list().first() {
         _ if !a.proc_meter.fresh => "Midiendo programas…".to_string(),
         Some(p) if p.cpu >= 1.0 => format!("Más: {} · {}", short(&p.name), percent(p.cpu)),
         _ => "Ningún programa destaca".to_string(),
@@ -166,7 +175,7 @@ fn summary(c: &mut Canvas, a: &App) {
     gauge(c, X, "Procesador", &format!("{:.0}%", a.cpu), a.cpu, level(a.cpu), ("uso total", &cpu_top), Some(Action::ShowPrograms(true)));
 
     let used = format!("{:.1} de {:.1} GB", gb(a.ram.used()), gb(a.ram.total));
-    let ram_top = a.procs.by_ram.first().map_or(String::new(), |p| format!("Más: {} · {}", short(&p.name), size(p.bytes)));
+    let ram_top = a.procs.first().map_or(String::new(), |p| format!("Más: {} · {}", short(&p.name), size(p.bytes)));
     let ram = a.ram.percent();
     gauge(c, second, "Memoria", &format!("{ram:.0}%"), ram, level(ram), (&used, &ram_top), Some(Action::ShowPrograms(false)));
 
@@ -268,33 +277,57 @@ fn tabs(c: &mut Canvas, by_cpu: bool) {
     }
 }
 
+/// Inicial del nombre en un cuadrito, con un color fijo para cada nombre.
+fn badge(c: &Canvas, x: i32, y: i32, name: &str) -> u32 {
+    let colors = [ACCENT, TEAL, WARN, 0x4FA8FF, 0xE879C7];
+    let color = colors[name.bytes().map(usize::from).sum::<usize>() % colors.len()];
+    let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
+    c.rect((x, y, 30, 30), 9, RAISED);
+    c.text(c.fonts.bold, color, (x, y, 30, 30), CENTER, &initial);
+    color
+}
+
+/// Primera fila visible de una lista con desplazamiento.
+fn first_row(scroll: usize, len: usize, rows: usize) -> usize {
+    scroll.min(len.saturating_sub(rows))
+}
+
 fn programs(c: &mut Canvas, a: &App) {
-    let subtitle = if a.by_cpu {
-        "Los que más procesador usan, en % del total del equipo"
+    let list = a.program_list();
+    let what = if a.by_cpu { "procesador" } else { "memoria" };
+    let subtitle = if a.search.is_empty() {
+        format!("{} programas, de los que más {what} usan a los que menos · rueda del mouse para ver más", list.len())
     } else {
-        "Los que más memoria usan ahora (valores aproximados)"
+        let plural = if list.len() == 1 { "" } else { "s" };
+        format!("{} programa{plural} con \"{}\"", list.len(), a.search)
     };
-    header(c, "Programas", subtitle);
+    header(c, "Programas", &subtitle);
     tabs(c, a.by_cpu);
+    // fondo del buscador (el cuadro de texto es un control de Windows)
+    c.rect((X + W - 250, 86, 250, 32), 10, CARD);
     card(c, (X, 128, W, 448));
     if a.by_cpu && !a.proc_meter.fresh {
         c.text(c.fonts.normal, MUTED, (X, 300, W, 30), CENTER, "Midiendo…");
         return;
     }
-    let list: &[Program] = if a.by_cpu { &a.procs.by_cpu } else { &a.procs.by_ram };
+    if list.is_empty() {
+        c.text(c.fonts.normal, MUTED, (X, 300, W, 30), CENTER, "Ningún programa coincide");
+        return;
+    }
     let value = |p: &Program| if a.by_cpu { p.cpu as f64 } else { p.bytes as f64 };
-    let max = list.first().map_or(1.0, |p| value(p).max(1e-9));
-    let colors = [ACCENT, TEAL, WARN, 0x4FA8FF, 0xE879C7];
-    for (i, p) in list.iter().enumerate() {
+    // la barra se compara con el que más usa de todos, no con el primero visible
+    let max = list.iter().map(|p| value(p)).fold(1e-9, f64::max);
+    let start = first_row(a.scroll, list.len(), PROGRAM_ROWS);
+    for (i, p) in list.iter().skip(start).take(PROGRAM_ROWS).enumerate() {
         let y = 136 + i as i32 * 47;
         if i > 0 {
             c.rect((X + 16, y - 1, W - 32, 1), 0, LINE);
         }
-        let color = colors[p.name.bytes().map(usize::from).sum::<usize>() % colors.len()];
-        let initial = p.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-        c.rect((X + 16, y + 8, 30, 30), 9, RAISED);
-        c.text(c.fonts.bold, color, (X + 16, y + 8, 30, 30), CENTER, &initial);
-        c.text(c.fonts.bold, TEXT, (X + 60, y + 6, 250, 22), LEFT, short(&p.name));
+        let color = badge(c, X + 16, y + 8, &p.name);
+        c.text(c.fonts.bold, TEXT, (X + 60, y + 6, 200, 22), LEFT, short(&p.name));
+        if p.count > 1 {
+            c.text(c.fonts.small, MUTED, (X + 270, y + 6, 110, 22), RIGHT, &format!("{} procesos", p.count));
+        }
         c.rect((X + 60, y + 32, 320, 4), 2, RAISED);
         c.rect((X + 60, y + 32, ((320.0 * value(p) / max) as i32).max(4), 4), 2, color);
 
@@ -322,10 +355,10 @@ fn programs(c: &mut Canvas, a: &App) {
 
 /// Fila de la sección Almacenamiento; devuelve dónde va el botón.
 fn storage_row(c: &Canvas, y: i32, title: &str, detail: &str) -> Area {
-    card(c, (X, y, W, 60));
-    c.text(c.fonts.bold, TEXT, (X + 20, y + 9, W - 200, 22), LEFT, title);
-    c.text(c.fonts.small, MUTED, (X + 20, y + 31, W - 190, 20), LEFT, detail);
-    (X + W - 140, y + 13, 120, 34)
+    card(c, (X, y, W, 54));
+    c.text(c.fonts.bold, TEXT, (X + 20, y + 6, W - 200, 22), LEFT, title);
+    c.text(c.fonts.small, MUTED, (X + 20, y + 28, W - 190, 20), LEFT, detail);
+    (X + W - 140, y + 10, 120, 34)
 }
 
 fn storage(c: &mut Canvas, a: &App) {
@@ -365,7 +398,7 @@ fn storage(c: &mut Canvas, a: &App) {
     };
     let button = storage_row(c, y, "Archivos temporales", &files(s.temp));
     c.button(button, wait("Limpiar"), false, (!busy && s.temp.0 > 0).then_some(Action::Clean(Folder::Temp)));
-    y += 68;
+    y += 60;
 
     match s.windows_temp {
         Some(t) => {
@@ -377,7 +410,7 @@ fn storage(c: &mut Canvas, a: &App) {
             c.button(button, "Activar", false, Some(Action::Elevate));
         }
     }
-    y += 68;
+    y += 60;
 
     let bin = match s.bin {
         Some((0, _)) => "Vacía.".to_string(),
@@ -387,17 +420,129 @@ fn storage(c: &mut Canvas, a: &App) {
     let button = storage_row(c, y, "Papelera de reciclaje", &bin);
     let full_bin = s.bin.is_some_and(|b| b.0 > 0);
     c.button(button, wait("Vaciar"), false, (!busy && full_bin).then_some(Action::EmptyBin));
-    y += 68;
+    y += 60;
 
     let downloads = s.downloads.map_or("No se encontró la carpeta.".to_string(), |b| {
         format!("{} · revisá instaladores y archivos que ya no uses", size(b))
     });
     let button = storage_row(c, y, "Descargas", &downloads);
     c.button(button, "Abrir", false, s.downloads.is_some().then_some(Action::OpenDownloads));
-    y += 68;
+    y += 60;
+
+    let button = storage_row(c, y, "Carpetas grandes", "Qué ocupa más lugar en tu carpeta de usuario.");
+    c.button(button, "Ver", false, Some(Action::Go(Page::Folders)));
+    y += 60;
 
     let button = storage_row(c, y, "Más opciones de Windows", "Limpieza de actualizaciones viejas y otros archivos del sistema.");
     c.button(button, "Abrir", false, Some(Action::Open("ms-settings:storagesense")));
+}
+
+fn folders(c: &mut Canvas, a: &App) {
+    header(c, "Carpetas grandes", &a.folder.display().to_string());
+    c.button((X, 86, 100, 32), "‹ Volver", false, Some(Action::FolderUp));
+    c.button((X + 110, 86, 200, 32), "Abrir en el Explorador", false, Some(Action::Explore));
+    card(c, (X, 128, W, 448));
+    let Some(items) = &a.folder_items else {
+        c.text(c.fonts.normal, MUTED, (X, 290, W, 30), CENTER, "Calculando…");
+        c.text(c.fonts.small, MUTED, (X, 318, W, 24), CENTER, "Las carpetas con muchos archivos pueden tardar unos segundos.");
+        return;
+    };
+    let total: u64 = items.iter().map(|e| e.bytes).sum();
+    c.text(c.fonts.bold, TEXT, (X + 320, 86, W - 320, 32), RIGHT, &format!("Total: {}", size(total)));
+    if items.is_empty() {
+        c.text(c.fonts.normal, MUTED, (X, 300, W, 30), CENTER, "Carpeta vacía");
+        return;
+    }
+    let max = items.first().map_or(1, |e| e.bytes.max(1));
+    let start = first_row(a.scroll, items.len(), FOLDER_ROWS);
+    for (i, e) in items.iter().enumerate().skip(start).take(FOLDER_ROWS) {
+        let row = (i - start) as i32;
+        let y = 136 + row * 47;
+        // las carpetas se pueden abrir para ver qué tienen adentro
+        let area = (X + 6, y + 1, W - 12, 45);
+        let hover = e.dir && c.clickable(area, Action::FolderOpen(i));
+        if hover {
+            c.rect(area, 10, CARD_HOVER);
+        } else if row > 0 {
+            c.rect((X + 16, y - 1, W - 32, 1), 0, LINE);
+        }
+        c.rect((X + 16, y + 8, 30, 30), 9, RAISED);
+        let (icon, color) = if e.dir { ("\u{ED25}", WARN) } else { ("\u{E7C3}", MUTED) };
+        c.text(c.fonts.icon, color, (X + 16, y + 8, 30, 30), CENTER, icon);
+        c.text(c.fonts.bold, TEXT, (X + 60, y + 6, W - 260, 22), LEFT, &e.name);
+        c.rect((X + 60, y + 32, 320, 4), 2, RAISED);
+        c.rect((X + 60, y + 32, ((320 * e.bytes / max) as i32).max(4), 4), 2, if e.dir { ACCENT } else { TEAL });
+        let pct = e.bytes as f64 * 100.0 / total.max(1) as f64;
+        c.text(c.fonts.normal, TEXT, (X + W - 220, y + 4, 160, 22), RIGHT, &size(e.bytes));
+        c.text(c.fonts.small, MUTED, (X + W - 220, y + 24, 160, 18), RIGHT, &format!("{pct:.0}% de esta carpeta"));
+        if e.dir {
+            c.text(c.fonts.icon, if hover { TEXT } else { MUTED }, (X + W - 46, y, 22, 46), CENTER, "\u{E76C}");
+        }
+    }
+}
+
+/// Velocidad en KB/s o MB/s.
+fn speed(bytes: f64) -> String {
+    if bytes >= 1048576.0 {
+        format!("{:.1} MB/s", bytes / 1048576.0)
+    } else {
+        format!("{:.0} KB/s", bytes / 1024.0)
+    }
+}
+
+fn network(c: &mut Canvas, a: &App) {
+    header(c, "Red", "Velocidad de tu conexión y programas conectados a internet");
+    let w = (W - 12) / 2;
+    let stats = [
+        (X, "Descarga", ACCENT, a.net.map(|n| (n.down, n.total_down))),
+        (X + w + 12, "Subida", TEAL, a.net.map(|n| (n.up, n.total_up))),
+    ];
+    for (x, title, color, data) in stats {
+        card(c, (x, 90, w, 96));
+        c.dot(x + 16, 106, 8, color);
+        c.text(c.fonts.bold, MUTED, (x + 30, 98, w - 46, 22), LEFT, title);
+        let (now, mbps, total) = match data {
+            // los planes de internet se miden en megabits: 1 byte = 8 bits
+            Some((rate, total)) => (speed(rate), format!("{:.1} Mbps", rate * 8.0 / 1e6), format!("{} desde que se conectó", size(total))),
+            None => ("…".into(), String::new(), "Midiendo…".into()),
+        };
+        c.text(c.fonts.big, TEXT, (x + 16, 122, w / 2, 36), LEFT, &now);
+        c.text(c.fonts.normal, MUTED, (x + w / 2, 122, w / 2 - 16, 36), RIGHT, &mbps);
+        c.text(c.fonts.small, MUTED, (x + 16, 160, w - 32, 20), LEFT, &total);
+    }
+
+    // gráfico con escala automática: el pico de los 2 minutos llega arriba
+    card(c, (X, 198, W, 150));
+    c.text(c.fonts.bold, MUTED, (X + 16, 206, 200, 22), LEFT, "Últimos 2 minutos");
+    let peak = a.down_history.iter().chain(&a.up_history).copied().fold(0.0f32, f32::max).max(50.0 * 1024.0);
+    c.text(c.fonts.small, MUTED, (X + W - 216, 206, 200, 22), RIGHT, &format!("arriba: {}", speed(peak as f64)));
+    let chart = (X + 16, 238, W - 32, 96);
+    for i in 0..3 {
+        c.rect((chart.0, chart.1 + i * 48, chart.2, 1), 0, LINE);
+    }
+    let scale = |v: &Vec<f32>| v.iter().map(|x| x * 100.0 / peak).collect::<Vec<_>>();
+    c.line_chart(chart, &scale(&a.down_history), HISTORY, ACCENT);
+    c.line_chart(chart, &scale(&a.up_history), HISTORY, TEAL);
+
+    // programas con conexiones abiertas
+    card(c, (X, 360, W, 216));
+    c.text(c.fonts.bold, MUTED, (X + 16, 368, 300, 22), LEFT, "Programas conectados");
+    c.text(c.fonts.small, MUTED, (X + 300, 368, W - 316, 22), RIGHT, "Windows no informa cuánto usa cada uno; sí sus conexiones");
+    if a.connected.is_empty() {
+        c.text(c.fonts.normal, MUTED, (X, 450, W, 30), CENTER, "Ningún programa conectado");
+        return;
+    }
+    let most = a.connected.first().map_or(1, |p| p.1.max(1));
+    let start = first_row(a.scroll, a.connected.len(), NET_ROWS);
+    for (row, (name, n)) in a.connected.iter().skip(start).take(NET_ROWS).enumerate() {
+        let y = 396 + row as i32 * 36;
+        let color = badge(c, X + 16, y + 3, name);
+        c.text(c.fonts.bold, TEXT, (X + 60, y, 260, 36), LEFT, short(name));
+        c.rect((X + 330, y + 16, 240, 4), 2, RAISED);
+        c.rect((X + 330, y + 16, (240 * *n / most) as i32, 4), 2, color);
+        let label = if *n == 1 { "1 conexión".to_string() } else { format!("{n} conexiones") };
+        c.text(c.fonts.small, MUTED, (X + W - 136, y, 120, 36), RIGHT, &label);
+    }
 }
 
 fn startup(c: &mut Canvas, a: &App) {
