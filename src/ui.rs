@@ -10,12 +10,15 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
 
+use crate::extras::Folder;
 use crate::sys::wide;
 
 // Colores 0x00RRGGBB
 pub const BG: u32 = 0x0F1117;
 pub const SIDE: u32 = 0x13161F;
 pub const CARD: u32 = 0x1A1E29;
+/// tarjeta clicable con el mouse encima
+pub const CARD_HOVER: u32 = 0x20253A;
 pub const RAISED: u32 = 0x242939;
 pub const LINE: u32 = 0x2A3042;
 pub const TEXT: u32 = 0xE9EBF2;
@@ -48,6 +51,7 @@ pub enum Page {
     #[default]
     Summary,
     Programs,
+    Storage,
     Startup,
     Assistant,
     Settings,
@@ -64,7 +68,13 @@ pub enum Action {
     ToggleStartup(usize),
     Autostart,
     Elevate,
-    Clean,
+    /// Programas ordenados por CPU (true) o por memoria
+    ShowPrograms(bool),
+    Clean(Folder),
+    EmptyBin,
+    /// carpeta o dirección para abrir con el Explorador
+    Open(&'static str),
+    OpenDownloads,
     Quit,
 }
 

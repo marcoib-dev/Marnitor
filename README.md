@@ -13,11 +13,12 @@
 
 | Sección | Para qué sirve |
 |---|---|
-| **Resumen** | Uso de CPU y RAM, temperatura, historial de 2 minutos, batería (con desgaste), disco, botones **Liberar RAM** y **Pedir consejos** |
-| **Programas** | Los 10 que más memoria usan, con botón para cerrarlos |
+| **Resumen** | Uso de CPU y RAM con el programa que más consume de cada uno, temperatura (con la máxima de 2 minutos), historial de 2 minutos, batería (desgaste y ciclos), disco, botones **Liberar RAM** y **Pedir consejos**. Las tarjetas de CPU, Memoria y Disco llevan a su detalle |
+| **Programas** | Los 9 que más memoria o más procesador usan (dos pestañas), con botón para cerrarlos |
+| **Almacenamiento** | Espacio de cada disco; limpiar temporales (del usuario y de Windows), vaciar la papelera, abrir Descargas y el Sensor de almacenamiento de Windows |
 | **Inicio** | Activar o desactivar lo que arranca con Windows |
 | **Asistente IA** | Preguntas a DeepSeek sobre el estado actual del equipo |
-| **Ajustes** | Arranque con Windows, temperatura, limpieza de temporales, clave de la IA y salida |
+| **Ajustes** | Arranque con Windows, temperatura, clave de la IA y salida |
 
 Además queda como icono junto al reloj, con CPU, temperatura y RAM al pasar el mouse.
 
@@ -80,9 +81,19 @@ Pide a Windows que recorte la memoria de los procesos accesibles. Como administr
 
 Usa el mismo interruptor que el Administrador de tareas: **no borra nada** y todo se puede reactivar. Las entradas para todos los usuarios requieren administrador.
 
-### Limpiar temporales
+### Almacenamiento
 
-Borra de `%LOCALAPPDATA%\Temp` los archivos creados y modificados hace más de 24 horas. Muestra cuántos son y pide confirmación. **No van a la papelera.** No sigue enlaces ni accesos a otras carpetas.
+Al entrar calcula, en segundo plano, cuánto ocupa cada cosa. Todo pide confirmación antes de borrar.
+
+- **Archivos temporales:** borra de `%LOCALAPPDATA%\Temp` los archivos creados y modificados hace más de 24 horas. **No van a la papelera.** No sigue enlaces ni accesos a otras carpetas, y saltea los que estén en uso.
+- **Temporales de Windows:** lo mismo en `C:\Windows\Temp`. Solo como administrador.
+- **Papelera de reciclaje:** la vacía en todos los discos.
+- **Descargas:** solo muestra cuánto ocupa y abre la carpeta; Marnitor nunca borra tus archivos.
+- **Más opciones de Windows:** abre el Sensor de almacenamiento, que limpia actualizaciones viejas y otros archivos del sistema.
+
+### CPU por programa
+
+Se calcula comparando el tiempo de procesador de cada proceso entre dos mediciones, como el Administrador de tareas. El porcentaje es sobre el total del equipo (todos los núcleos). En la pestaña **Procesador** se actualiza cada 2 segundos; en el resto, cada 10.
 
 ### Asistente IA
 
@@ -94,7 +105,7 @@ Marnitor solo se conecta a internet cuando usás el asistente, y solo a `api.dee
 
 - tu pregunta y los últimos mensajes de la conversación;
 - uso de CPU y RAM, temperatura, nombre de la GPU, espacio en disco y batería;
-- los nombres y la memoria de los 5 programas que más consumen.
+- los nombres de los 5 programas que más memoria usan (con su memoria) y de los que más CPU usan (con su porcentaje).
 
 La clave se guarda en `%APPDATA%\Marnitor\key.bin`, cifrada con DPAPI para tu usuario de Windows.
 

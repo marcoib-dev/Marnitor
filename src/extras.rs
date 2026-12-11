@@ -12,6 +12,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, I
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::UI::Shell::{SHEmptyRecycleBinW, SHQueryRecycleBinW};
 
 use crate::sys::{dll_fn, wide};
 
@@ -137,7 +138,53 @@ pub fn disk() -> (u64, u64) {
     (free, total)
 }
 
-// ---------- Temporales ----------
+pub struct Drive {
+    /// "C:"
+    pub name: String,
+    pub free: u64,
+    pub total: u64,
+}
+
+/// Discos fijos de la PC (sin pendrives ni unidades de red).
+pub fn drives() -> Vec<Drive> {
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .filter_map(|i| {
+            let name = format!("{}:", (b'A' + i) as char);
+            let root = wide(&format!("{name}\\"));
+            let (mut free, mut total) = (0, 0);
+            let ok = unsafe {
+                GetDriveTypeW(root.as_ptr()) == 3 /* DRIVE_FIXED */
+                    && GetDiskFreeSpaceExW(root.as_ptr(), &mut free, &mut total, null_mut()) != 0
+            };
+            (ok && total > 0).then_some(Drive { name, free, total })
+        })
+        .collect()
+}
+
+// ---------- Almacenamiento ----------
+
+/// Carpetas que Marnitor sabe limpiar.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Folder {
+    /// temporales del usuario
+    Temp,
+    /// temporales de Windows; solo como administrador
+    WindowsTemp,
+}
+
+impl Folder {
+    pub fn path(self) -> Option<PathBuf> {
+        match self {
+            Folder::Temp => temp_dir(),
+            Folder::WindowsTemp => {
+                let p = PathBuf::from(std::env::var_os("SystemRoot")?).join("Temp");
+                p.is_dir().then_some(p)
+            }
+        }
+    }
+}
 
 /// Carpeta de temporales del usuario. Se arma desde LOCALAPPDATA para que una
 /// variable TEMP mal configurada nunca apunte a otra parte.
@@ -145,6 +192,68 @@ pub fn temp_dir() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Temp");
     p.is_dir().then_some(p)
 }
+
+pub fn downloads_dir() -> Option<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("USERPROFILE")?).join("Downloads");
+    p.is_dir().then_some(p)
+}
+
+#[repr(C)]
+struct RecycleInfo {
+    size: u32,
+    bytes: i64,
+    items: i64,
+}
+
+/// (elementos, bytes) en la papelera de todos los discos.
+pub fn recycle_bin() -> Option<(u64, u64)> {
+    let mut info = RecycleInfo { size: size_of::<RecycleInfo>() as u32, bytes: 0, items: 0 };
+    let hr = unsafe { SHQueryRecycleBinW(null(), (&mut info as *mut RecycleInfo).cast()) };
+    (hr == 0).then_some((info.items.max(0) as u64, info.bytes.max(0) as u64))
+}
+
+/// Vacía la papelera sin ventanas ni sonido (la confirmación la pide Marnitor).
+pub fn empty_recycle_bin() -> bool {
+    // SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND
+    unsafe { SHEmptyRecycleBinW(null_mut(), null(), 1 | 2 | 4) == 0 }
+}
+
+/// Lo que muestra la sección Almacenamiento. Se calcula en otro hilo.
+pub struct Storage {
+    pub drives: Vec<Drive>,
+    /// (archivos viejos, bytes) que se pueden borrar
+    pub temp: (u32, u64),
+    /// None sin permisos de administrador
+    pub windows_temp: Option<(u32, u64)>,
+    pub bin: Option<(u64, u64)>,
+    pub downloads: Option<u64>,
+}
+
+pub fn storage(admin: bool) -> Storage {
+    let scan = |f: Folder| f.path().map_or((0, 0), |d| clean(&d, false));
+    Storage {
+        drives: drives(),
+        temp: scan(Folder::Temp),
+        windows_temp: admin.then(|| scan(Folder::WindowsTemp)),
+        bin: recycle_bin(),
+        downloads: downloads_dir().map(|d| folder_size(&d)),
+    }
+}
+
+/// Tamaño total de una carpeta, sin seguir enlaces.
+pub fn folder_size(dir: &Path) -> u64 {
+    let mut total = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(m) = entry.metadata() else { continue };
+        if m.file_attributes() & REPARSE_POINT != 0 {
+            continue;
+        }
+        total += if m.is_dir() { folder_size(&entry.path()) } else { m.len() };
+    }
+    total
+}
+
+// ---------- Temporales ----------
 
 const REPARSE_POINT: u32 = 0x400;
 
@@ -218,6 +327,35 @@ mod tests {
 
         std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn tamano_de_carpeta_sin_seguir_enlaces() {
+        let base = std::env::temp_dir().join(format!("marnitor_tamano_{}", std::process::id()));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a"), b"123").unwrap();
+        std::fs::write(base.join("sub\\b"), b"4567").unwrap();
+        assert_eq!(folder_size(&base), 7);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Diagnóstico: cargo test --release -- --ignored --nocapture almacenamiento
+    #[test]
+    #[ignore]
+    fn almacenamiento_real() {
+        let s = storage(false);
+        for d in &s.drives {
+            println!("{}: {} libres de {}", d.name, d.free, d.total);
+        }
+        println!("temporales: {:?}", s.temp);
+        println!("papelera: {:?}", s.bin);
+        println!("descargas: {:?}", s.downloads);
+        let mut meter = crate::sys::ProcMeter::default();
+        meter.sample(5);
+        std::thread::sleep(Duration::from_secs(2));
+        for p in meter.sample(5).by_cpu {
+            println!("cpu {:>5.1}%  {}", p.cpu, p.name);
+        }
     }
 
     /// Diagnóstico: cargo test --release -- --ignored --nocapture bateria

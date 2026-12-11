@@ -7,12 +7,12 @@ Prioridad del proyecto: **gastar la menor RAM posible**. De ahí salen casi toda
 | Archivo | Contenido |
 |---|---|
 | `src/main.rs` | Estado (`App`), ventana, mensajes de Windows, acciones, avisos, texto de contexto para la IA |
-| `src/views.rs` | Las cinco pantallas; solo dibujan a partir del estado |
+| `src/views.rs` | Las seis pantallas; solo dibujan a partir del estado |
 | `src/ui.rs` | Colores, escala DPI, primitivas de dibujo, zonas clicables |
-| `src/sys.rs` | CPU, RAM, procesos, GPU, liberación de memoria |
+| `src/sys.rs` | CPU, RAM, procesos (memoria y CPU por programa), GPU, liberación de memoria |
 | `src/temp.rs` | Temperatura de CPU Intel mediante PawnIO |
 | `src/apps.rs` | Cierre de programas y programas de inicio |
-| `src/extras.rs` | Batería, disco, limpieza de temporales |
+| `src/extras.rs` | Batería, discos, papelera, limpieza de temporales |
 | `src/ai.rs` | Cliente de DeepSeek y guardado de la clave |
 | `src/tray.rs` | Icono junto al reloj y notificaciones |
 | `build.rs` | Incrusta icono y manifiesto en el `.exe` |
@@ -27,7 +27,8 @@ Un temporizador cada 2 segundos llama a `App::refresh`, evalúa los avisos y act
 | Dato | Frecuencia |
 |---|---|
 | CPU, temperatura, RAM, batería | cada 2 s |
-| Programas y disco | cada 10 s, con la ventana visible |
+| Programas y disco | cada 10 s, con la ventana visible; programas cada 2 s en su pantalla |
+| Almacenamiento (temporales, papelera, Descargas) | al entrar a esa pantalla y después de limpiar, en otro hilo |
 | GPU | al arrancar o mostrar la ventana; cada 2 s solo si tiene sensor y está visible |
 | Desgaste de batería | una vez, al arrancar |
 
@@ -50,6 +51,8 @@ Un mutex `Local\Marnitor` detecta si ya está abierto; la segunda copia envía `
 ## Detalles por función
 
 - **CPU:** diferencia de `GetSystemTimes` entre dos muestras.
+- **CPU por programa:** diferencia de `GetProcessTimes` por proceso (`sys::ProcMeter`), dividida por el tiempo transcurrido y la cantidad de núcleos. Si la muestra anterior tiene más de 12 s (ventana recién mostrada), no se muestra y se vuelve a medir en el siguiente ciclo.
+- **Papelera:** `SHQueryRecycleBinW` y `SHEmptyRecycleBinW` de shell32 (ya enlazada por el icono).
 - **GPU:** funciones `D3DKMT*` de `gdi32.dll`.
 - **Temperatura:** carga `PawnIOLib.dll` por ruta completa desde `Program Files` y lee los MSR `0x1A2` (temperatura máxima) y `0x1B1` (grados que faltan para llegar a ella).
 - **Desgaste:** `IOCTL_BATTERY_QUERY_INFORMATION` sobre la primera batería.

@@ -1,6 +1,7 @@
 //! Las pantallas. Solo dibujan a partir del estado; no cambian nada.
 
-use crate::sys::gb;
+use crate::extras::Folder;
+use crate::sys::{gb, Program};
 use crate::ui::*;
 use crate::{App, HISTORY};
 
@@ -16,6 +17,7 @@ pub const CHAT_LOG: Area = (X + 14, 134, W - 28, 372);
 pub const CHAT_INPUT: Area = (X + 16, 544, W - 148, 22);
 
 pub const STARTUP_ROWS: usize = 8;
+pub const PROGRAM_ROWS: usize = 9;
 
 fn level(pct: f32) -> u32 {
     if pct >= 85.0 {
@@ -27,12 +29,35 @@ fn level(pct: f32) -> u32 {
     }
 }
 
+/// Tamaño legible: MB hasta 1 GB, después GB con un decimal.
+pub fn size(bytes: u64) -> String {
+    let mb = bytes as f64 / 1048576.0;
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{mb:.0} MB")
+    }
+}
+
+fn percent(v: f32) -> String {
+    if v < 10.0 {
+        format!("{v:.1}%")
+    } else {
+        format!("{v:.0}%")
+    }
+}
+
+fn short(name: &str) -> &str {
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
 pub fn draw(c: &mut Canvas, a: &App) {
     c.rect((0, 0, WIDTH, HEIGHT), 0, BG);
     sidebar(c, a);
     match a.page {
         Page::Summary => summary(c, a),
         Page::Programs => programs(c, a),
+        Page::Storage => storage(c, a),
         Page::Startup => startup(c, a),
         Page::Assistant => assistant(c, a),
         Page::Settings => settings(c, a),
@@ -54,6 +79,7 @@ fn sidebar(c: &mut Canvas, a: &App) {
     let items = [
         (Page::Summary, "\u{E80F}", "Resumen"),
         (Page::Programs, "\u{E71D}", "Programas"),
+        (Page::Storage, "\u{EDA2}", "Almacenamiento"),
         (Page::Startup, "\u{E7E8}", "Inicio"),
         (Page::Assistant, "\u{E8BD}", "Asistente IA"),
         (Page::Settings, "\u{E713}", "Ajustes"),
@@ -73,18 +99,25 @@ fn sidebar(c: &mut Canvas, a: &App) {
         c.text(if active { c.fonts.bold } else { c.fonts.normal }, color, (60, area.1, 120, 40), LEFT, label);
     }
 
-    // estado general siempre visible
-    let (color, label) = if a.cpu_temp.is_some_and(|t| t >= 90) {
-        (BAD, "CPU muy caliente")
+    // estado general siempre visible; un clic lleva a donde está el problema
+    let (free, total) = a.disk;
+    let (color, label, action) = if a.cpu_temp.is_some_and(|t| t >= 90) {
+        (BAD, "CPU muy caliente", Some(Action::ShowPrograms(true)))
     } else if a.ram.percent() >= 85.0 {
-        (BAD, "RAM casi llena")
+        (BAD, "RAM casi llena", Some(Action::ShowPrograms(false)))
     } else if a.cpu >= 85.0 {
-        (WARN, "CPU muy ocupada")
+        (WARN, "CPU muy ocupada", Some(Action::ShowPrograms(true)))
+    } else if total > 0 && free * 10 < total {
+        (WARN, "Disco casi lleno", Some(Action::Go(Page::Storage)))
     } else {
-        (TEAL, "Todo en orden")
+        (TEAL, "Todo en orden", None)
     };
-    c.dot(24, HEIGHT - 33, 8, color);
-    c.text(c.fonts.small, MUTED, (42, HEIGHT - 40, 150, 22), LEFT, label);
+    let area = (12, HEIGHT - 48, SIDEBAR - 24, 36);
+    if action.is_some_and(|act| c.clickable(area, act)) {
+        c.rect(area, 10, CARD);
+    }
+    c.dot(24, HEIGHT - 34, 8, color);
+    c.text(c.fonts.small, MUTED, (42, HEIGHT - 41, 150, 22), LEFT, label);
 }
 
 fn header(c: &Canvas, title: &str, subtitle: &str) {
@@ -96,59 +129,95 @@ fn card(c: &Canvas, area: Area) {
     c.rect(area, 14, CARD);
 }
 
-fn gauge(c: &Canvas, x: i32, title: &str, value: &str, pct: f32, color: u32, detail: &str) {
+/// Tarjeta que, con `action`, se ilumina al pasar el mouse y lleva una flecha.
+fn panel(c: &mut Canvas, area: Area, action: Option<Action>) {
+    let link = action.is_some();
+    let hover = action.is_some_and(|act| c.clickable(area, act));
+    c.rect(area, 14, if hover { CARD_HOVER } else { CARD });
+    if link {
+        let (x, y, w, _) = area;
+        c.text(c.fonts.icon, if hover { TEXT } else { MUTED }, (x + w - 34, y + 8, 22, 26), CENTER, "\u{E76C}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gauge(c: &mut Canvas, x: i32, title: &str, value: &str, pct: f32, color: u32, lines: (&str, &str), action: Option<Action>) {
     let w = (W - 24) / 3;
-    card(c, (x, 90, w, 196));
-    c.text(c.fonts.bold, MUTED, (x + 16, 100, w - 32, 22), LEFT, title);
-    c.ring(x + w / 2, 184, 52, pct, color);
-    c.text(c.fonts.big, TEXT, (x, 164, w, 40), CENTER, value);
-    c.text(c.fonts.small, MUTED, (x + 8, 252, w - 16, 22), CENTER, detail);
+    panel(c, (x, 90, w, 196), action);
+    c.text(c.fonts.bold, MUTED, (x + 16, 100, w - 50, 22), LEFT, title);
+    c.ring(x + w / 2, 180, 50, pct, color);
+    c.text(c.fonts.big, TEXT, (x, 160, w, 40), CENTER, value);
+    c.text(c.fonts.small, MUTED, (x + 8, 240, w - 16, 20), CENTER, lines.0);
+    c.text(c.fonts.small, TEXT, (x + 8, 259, w - 16, 20), CENTER, lines.1);
 }
 
 fn summary(c: &mut Canvas, a: &App) {
-    header(c, "Resumen", "Cómo está tu equipo ahora mismo");
+    header(c, "Resumen", "Cómo está tu equipo ahora mismo. Tocá una tarjeta para ver más.");
     let w = (W - 24) / 3;
     let second = X + w + 12;
     let third = X + 2 * (w + 12);
 
-    gauge(c, X, "Procesador", &format!("{:.0}%", a.cpu), a.cpu, level(a.cpu), "uso de CPU");
+    // el programa que más consume, debajo de cada indicador
+    let cpu_top = match a.procs.by_cpu.first() {
+        _ if !a.proc_meter.fresh => "Midiendo programas…".to_string(),
+        Some(p) if p.cpu >= 1.0 => format!("Más: {} · {}", short(&p.name), percent(p.cpu)),
+        _ => "Ningún programa destaca".to_string(),
+    };
+    gauge(c, X, "Procesador", &format!("{:.0}%", a.cpu), a.cpu, level(a.cpu), ("uso total", &cpu_top), Some(Action::ShowPrograms(true)));
+
     let used = format!("{:.1} de {:.1} GB", gb(a.ram.used()), gb(a.ram.total));
-    gauge(c, second, "Memoria", &format!("{:.0}%", a.ram.percent()), a.ram.percent(), level(a.ram.percent()), &used);
+    let ram_top = a.procs.by_ram.first().map_or(String::new(), |p| format!("Más: {} · {}", short(&p.name), size(p.bytes)));
+    let ram = a.ram.percent();
+    gauge(c, second, "Memoria", &format!("{ram:.0}%"), ram, level(ram), (&used, &ram_top), Some(Action::ShowPrograms(false)));
 
     let gpu = a.gpus.iter().find_map(|g| g.temp);
     let gpu_text = gpu.map_or("GPU sin sensor".to_string(), |t| format!("GPU {t:.0} °C"));
     match a.cpu_temp {
         Some(t) => {
             let color = if t >= 90 { BAD } else if t >= 75 { WARN } else { TEAL };
-            gauge(c, third, "Temperatura", &format!("{t}°"), t as f32, color, &gpu_text);
+            let max = a.temp_history.iter().copied().fold(t as f32, f32::max);
+            let peak = format!("Máxima en 2 min: {max:.0}°");
+            gauge(c, third, "Temperatura", &format!("{t}°"), t as f32, color, (&gpu_text, &peak), None);
         }
         None => {
-            gauge(c, third, "Temperatura", "—", 0.0, TEAL, if a.can_elevate { "" } else { &gpu_text });
+            let lines = if a.can_elevate { ("", "") } else { (gpu_text.as_str(), "") };
+            gauge(c, third, "Temperatura", "—", 0.0, TEAL, lines, None);
             if a.can_elevate {
                 c.button((third + 24, 246, w - 48, 30), "Ver temperatura", false, Some(Action::Elevate));
             }
         }
     }
 
-    // historial de los últimos 2 minutos
+    // historial de los últimos 2 minutos, con el valor actual en la leyenda
     card(c, (X, 298, W, 148));
     c.text(c.fonts.bold, MUTED, (X + 16, 306, 200, 22), LEFT, "Últimos 2 minutos");
-    c.dot(X + W - 150, 313, 8, ACCENT);
-    c.text(c.fonts.small, MUTED, (X + W - 136, 306, 40, 22), LEFT, "CPU");
-    c.dot(X + W - 82, 313, 8, TEAL);
-    c.text(c.fonts.small, MUTED, (X + W - 68, 306, 60, 22), LEFT, "RAM");
+    let mut legend = vec![(ACCENT, format!("CPU {:.0}%", a.cpu)), (TEAL, format!("RAM {ram:.0}%"))];
+    if let Some(t) = a.cpu_temp {
+        legend.push((WARN, format!("Temp {t}°")));
+    }
+    let mut lx = X + W - 16 - legend.len() as i32 * 86;
+    for (color, label) in &legend {
+        c.dot(lx, 313, 8, *color);
+        c.text(c.fonts.small, MUTED, (lx + 14, 306, 70, 22), LEFT, label);
+        lx += 86;
+    }
     let chart = (X + 16, 340, W - 32, 92);
     for i in 0..3 {
         c.rect((chart.0, chart.1 + i * 46, chart.2, 1), 0, LINE);
     }
     c.line_chart(chart, &a.cpu_history, HISTORY, ACCENT);
     c.line_chart(chart, &a.ram_history, HISTORY, TEAL);
+    // grados en la misma escala de 0 a 100
+    c.line_chart(chart, &a.temp_history, HISTORY, WARN);
 
     // batería
     card(c, (X, 458, w, 118));
     c.text(c.fonts.bold, MUTED, (X + 16, 468, w - 32, 22), LEFT, "Batería");
     match a.battery {
         Some(b) => {
+            if let Some((_, cycles)) = a.wear.filter(|w| w.1 > 0) {
+                c.text(c.fonts.small, MUTED, (X + 16, 468, w - 32, 22), RIGHT, &format!("{cycles} ciclos"));
+            }
             let color = if !b.plugged && b.percent <= 15 { BAD } else { TEAL };
             c.text(c.fonts.big, TEXT, (X + 16, 494, w - 32, 36), LEFT, &format!("{}%", b.percent));
             c.rect((X + 16, 536, w - 32, 6), 3, RAISED);
@@ -166,9 +235,9 @@ fn summary(c: &mut Canvas, a: &App) {
         None => c.text(c.fonts.normal, MUTED, (X + 16, 500, w - 32, 30), LEFT, "Sin batería"),
     }
 
-    // disco
-    card(c, (second, 458, w, 118));
-    c.text(c.fonts.bold, MUTED, (second + 16, 468, w - 32, 22), LEFT, "Disco");
+    // disco: lleva a Almacenamiento
+    panel(c, (second, 458, w, 118), Some(Action::Go(Page::Storage)));
+    c.text(c.fonts.bold, MUTED, (second + 16, 468, w - 50, 22), LEFT, "Disco");
     let (free, total) = a.disk;
     let full = if total == 0 { 0.0 } else { 100.0 - free as f32 * 100.0 / total as f32 };
     c.text(c.fonts.big, TEXT, (second + 16, 494, w - 32, 36), LEFT, &format!("{:.0} GB", gb(free)));
@@ -183,13 +252,41 @@ fn summary(c: &mut Canvas, a: &App) {
     c.button((third + 14, 521, w - 28, 40), "Pedir consejos", false, (!a.ai_busy).then_some(Action::Advice));
 }
 
+/// Dos pestañas: Memoria y Procesador.
+fn tabs(c: &mut Canvas, by_cpu: bool) {
+    let area = (X, 86, 240, 32);
+    c.rect(area, 10, CARD);
+    for (i, (label, cpu)) in [("Memoria", false), ("Procesador", true)].into_iter().enumerate() {
+        let tab = (X + 3 + i as i32 * 117, 89, 117, 26);
+        let active = cpu == by_cpu;
+        let hover = !active && c.clickable(tab, Action::ShowPrograms(cpu));
+        if active || hover {
+            c.rect(tab, 8, if active { ACCENT } else { RAISED });
+        }
+        let color = if active { 0xFFFFFF } else if hover { TEXT } else { MUTED };
+        c.text(c.fonts.bold, color, tab, CENTER, label);
+    }
+}
+
 fn programs(c: &mut Canvas, a: &App) {
-    header(c, "Programas", "Los que más memoria usan ahora (valores aproximados)");
-    card(c, (X, 90, W, 486));
-    let max = a.top.first().map_or(1, |p| p.bytes.max(1));
+    let subtitle = if a.by_cpu {
+        "Los que más procesador usan, en % del total del equipo"
+    } else {
+        "Los que más memoria usan ahora (valores aproximados)"
+    };
+    header(c, "Programas", subtitle);
+    tabs(c, a.by_cpu);
+    card(c, (X, 128, W, 448));
+    if a.by_cpu && !a.proc_meter.fresh {
+        c.text(c.fonts.normal, MUTED, (X, 300, W, 30), CENTER, "Midiendo…");
+        return;
+    }
+    let list: &[Program] = if a.by_cpu { &a.procs.by_cpu } else { &a.procs.by_ram };
+    let value = |p: &Program| if a.by_cpu { p.cpu as f64 } else { p.bytes as f64 };
+    let max = list.first().map_or(1.0, |p| value(p).max(1e-9));
     let colors = [ACCENT, TEAL, WARN, 0x4FA8FF, 0xE879C7];
-    for (i, p) in a.top.iter().enumerate() {
-        let y = 98 + i as i32 * 47;
+    for (i, p) in list.iter().enumerate() {
+        let y = 136 + i as i32 * 47;
         if i > 0 {
             c.rect((X + 16, y - 1, W - 32, 1), 0, LINE);
         }
@@ -197,13 +294,20 @@ fn programs(c: &mut Canvas, a: &App) {
         let initial = p.name.chars().next().unwrap_or('?').to_uppercase().to_string();
         c.rect((X + 16, y + 8, 30, 30), 9, RAISED);
         c.text(c.fonts.bold, color, (X + 16, y + 8, 30, 30), CENTER, &initial);
-        let name = p.name.strip_suffix(".exe").unwrap_or(&p.name);
-        c.text(c.fonts.bold, TEXT, (X + 60, y + 6, 250, 22), LEFT, name);
+        c.text(c.fonts.bold, TEXT, (X + 60, y + 6, 250, 22), LEFT, short(&p.name));
         c.rect((X + 60, y + 32, 320, 4), 2, RAISED);
-        c.rect((X + 60, y + 32, (320 * p.bytes / max).max(4) as i32, 4), 2, color);
-        let mb = p.bytes as f64 / 1048576.0;
-        let size = if mb >= 1024.0 { format!("{:.1} GB", mb / 1024.0) } else { format!("{mb:.0} MB") };
-        c.text(c.fonts.normal, TEXT, (X + W - 220, y, 100, 46), RIGHT, &size);
+        c.rect((X + 60, y + 32, ((320.0 * value(p) / max) as i32).max(4), 4), 2, color);
+
+        // el dato de la pestaña arriba; el otro, más chico, abajo
+        let (main, other) = if a.by_cpu {
+            (percent(p.cpu), size(p.bytes))
+        } else {
+            (size(p.bytes), format!("CPU {}", percent(p.cpu)))
+        };
+        c.text(c.fonts.normal, TEXT, (X + W - 220, y + 4, 100, 22), RIGHT, &main);
+        if a.by_cpu || a.proc_meter.fresh {
+            c.text(c.fonts.small, MUTED, (X + W - 220, y + 24, 100, 18), RIGHT, &other);
+        }
 
         let button = (X + W - 100, y + 9, 84, 28);
         if p.closable {
@@ -214,6 +318,86 @@ fn programs(c: &mut Canvas, a: &App) {
             c.text(c.fonts.small, MUTED, button, CENTER, "de Windows");
         }
     }
+}
+
+/// Fila de la sección Almacenamiento; devuelve dónde va el botón.
+fn storage_row(c: &Canvas, y: i32, title: &str, detail: &str) -> Area {
+    card(c, (X, y, W, 60));
+    c.text(c.fonts.bold, TEXT, (X + 20, y + 9, W - 200, 22), LEFT, title);
+    c.text(c.fonts.small, MUTED, (X + 20, y + 31, W - 190, 20), LEFT, detail);
+    (X + W - 140, y + 13, 120, 34)
+}
+
+fn storage(c: &mut Canvas, a: &App) {
+    header(c, "Almacenamiento", "Espacio en tus discos y qué se puede liberar");
+    let Some(s) = &a.storage else {
+        card(c, (X, 90, W, 486));
+        c.text(c.fonts.normal, MUTED, (X, 300, W, 30), CENTER, "Calculando…");
+        return;
+    };
+
+    // discos
+    let drives = &s.drives[..s.drives.len().min(3)];
+    let height = 16 + drives.len().max(1) as i32 * 34;
+    card(c, (X, 90, W, height));
+    for (i, d) in drives.iter().enumerate() {
+        let y = 98 + i as i32 * 34;
+        let full = 100.0 - d.free as f32 * 100.0 / d.total as f32;
+        c.text(c.fonts.icon, MUTED, (X + 20, y, 22, 34), LEFT, "\u{EDA2}");
+        c.text(c.fonts.bold, TEXT, (X + 46, y, 40, 34), LEFT, &d.name);
+        let bar = W - 360;
+        c.rect((X + 92, y + 14, bar, 6), 3, RAISED);
+        c.rect((X + 92, y + 14, (bar as f32 * full / 100.0) as i32, 6), 3, level(full));
+        let text = format!("{} libres de {}", size(d.free), size(d.total));
+        c.text(c.fonts.small, MUTED, (X + W - 250, y, 230, 34), RIGHT, &text);
+    }
+
+    let busy = a.cleaning || a.scanning;
+    let wait = |label: &'static str| if a.cleaning { "…" } else { label };
+    let mut y = 90 + height + 12;
+
+    let files = |(n, b): (u32, u64)| {
+        if n == 0 {
+            "Nada para borrar: no hay archivos de más de un día.".to_string()
+        } else {
+            format!("{} en {n} archivos sin cambios hace más de un día", size(b))
+        }
+    };
+    let button = storage_row(c, y, "Archivos temporales", &files(s.temp));
+    c.button(button, wait("Limpiar"), false, (!busy && s.temp.0 > 0).then_some(Action::Clean(Folder::Temp)));
+    y += 68;
+
+    match s.windows_temp {
+        Some(t) => {
+            let button = storage_row(c, y, "Temporales de Windows", &files(t));
+            c.button(button, wait("Limpiar"), false, (!busy && t.0 > 0).then_some(Action::Clean(Folder::WindowsTemp)));
+        }
+        None => {
+            let button = storage_row(c, y, "Temporales de Windows", "Necesita permisos de administrador.");
+            c.button(button, "Activar", false, Some(Action::Elevate));
+        }
+    }
+    y += 68;
+
+    let bin = match s.bin {
+        Some((0, _)) => "Vacía.".to_string(),
+        Some((n, b)) => format!("{} en {n} elementos", size(b)),
+        None => "No se pudo consultar.".to_string(),
+    };
+    let button = storage_row(c, y, "Papelera de reciclaje", &bin);
+    let full_bin = s.bin.is_some_and(|b| b.0 > 0);
+    c.button(button, wait("Vaciar"), false, (!busy && full_bin).then_some(Action::EmptyBin));
+    y += 68;
+
+    let downloads = s.downloads.map_or("No se encontró la carpeta.".to_string(), |b| {
+        format!("{} · revisá instaladores y archivos que ya no uses", size(b))
+    });
+    let button = storage_row(c, y, "Descargas", &downloads);
+    c.button(button, "Abrir", false, s.downloads.is_some().then_some(Action::OpenDownloads));
+    y += 68;
+
+    let button = storage_row(c, y, "Más opciones de Windows", "Limpieza de actualizaciones viejas y otros archivos del sistema.");
+    c.button(button, "Abrir", false, Some(Action::Open("ms-settings:storagesense")));
 }
 
 fn startup(c: &mut Canvas, a: &App) {
@@ -285,7 +469,7 @@ fn setting(c: &Canvas, y: i32, title: &str, detail: &str) {
 }
 
 fn settings(c: &mut Canvas, a: &App) {
-    header(c, "Ajustes", "Opciones y mantenimiento");
+    header(c, "Ajustes", "Opciones de Marnitor");
     let right = X + W - 140;
 
     setting(c, 90, "Arrancar con Windows", "Se abre oculto, solo con el icono junto al reloj.");
@@ -304,14 +488,10 @@ fn settings(c: &mut Canvas, a: &App) {
         None => c.button((right, 195, 120, 36), "Activar", true, Some(Action::Elevate)),
     }
 
-    setting(c, 262, "Limpiar temporales", "Borra archivos temporales viejos. Pregunta antes.");
-    let label = if a.cleaning { "Buscando…" } else { "Limpiar" };
-    c.button((right, 281, 120, 36), label, false, (!a.cleaning).then_some(Action::Clean));
-
     let key = if a.has_key { "Guardada. Para cambiarla, pegá otra en el asistente." } else { "Sin configurar." };
-    setting(c, 348, "Clave de DeepSeek", key);
-    c.button((right, 367, 120, 36), "Abrir asistente", false, Some(Action::Go(Page::Assistant)));
+    setting(c, 262, "Clave de DeepSeek", key);
+    c.button((right, 281, 120, 36), "Abrir asistente", false, Some(Action::Go(Page::Assistant)));
 
-    setting(c, 434, "Salir de Marnitor", "La X de la ventana solo la oculta.");
-    c.button((right, 453, 120, 36), "Salir", false, Some(Action::Quit));
+    setting(c, 348, "Salir de Marnitor", "La X de la ventana solo la oculta.");
+    c.button((right, 367, 120, 36), "Salir", false, Some(Action::Quit));
 }

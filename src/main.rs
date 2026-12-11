@@ -37,6 +37,8 @@ const WM_SCAN_DONE: u32 = WM_APP + 4;
 const WM_CLEAN_DONE: u32 = WM_APP + 5;
 /// otra copia pide que se muestre la ventana
 const WM_SHOWME: u32 = WM_APP + 6;
+const WM_STORAGE_DONE: u32 = WM_APP + 7;
+const WM_BIN_DONE: u32 = WM_APP + 8;
 const TIMER: usize = 1;
 const INTERVAL_MS: u32 = 2000;
 
@@ -71,7 +73,13 @@ struct App {
     can_elevate: bool,
     ram: sys::Ram,
     gpus: Vec<sys::Gpu>,
-    top: Vec<sys::Program>,
+    proc_meter: sys::ProcMeter,
+    procs: sys::Programs,
+    /// la lista de Programas va ordenada por CPU en vez de memoria
+    by_cpu: bool,
+    temp_history: Vec<f32>,
+    storage: Option<extras::Storage>,
+    scanning: bool,
     battery: Option<extras::Battery>,
     wear: Option<(u32, u32)>,
     disk: (u64, u64),
@@ -104,14 +112,25 @@ impl App {
         self.battery = extras::battery();
         // lo más caro se mide cada 10 s; la GPU solo sigue si tiene sensor
         if visible && self.ticks % 5 == 0 {
-            self.top = sys::top_processes(10);
             self.disk = extras::disk();
+        }
+        // en Programas cada 2 s; si la medición anterior es vieja, se repite enseguida
+        let programs = self.page == Page::Programs || !self.proc_meter.fresh;
+        if visible && (self.ticks % 5 == 0 || programs) {
+            self.procs = self.proc_meter.sample(views::PROGRAM_ROWS);
         }
         if self.ticks == 0 || (visible && self.gpus.iter().any(|g| g.temp.is_some())) {
             self.gpus = sys::gpus();
         }
         self.ticks = self.ticks.wrapping_add(1);
-        for (history, value) in [(&mut self.cpu_history, self.cpu), (&mut self.ram_history, self.ram.percent())] {
+        let temp = self.cpu_temp.map(|t| t as f32);
+        let series = [
+            (&mut self.cpu_history, Some(self.cpu)),
+            (&mut self.ram_history, Some(self.ram.percent())),
+            (&mut self.temp_history, temp),
+        ];
+        for (history, value) in series {
+            let Some(value) = value else { continue };
             if history.len() == HISTORY {
                 history.remove(0);
             }
@@ -161,7 +180,8 @@ impl App {
             "Sos el asistente de Marnitor, un monitor de una PC con Windows. Respondé en español, \
              breve, en texto plano sin markdown. Da consejos concretos y seguros; no recomiendes \
              cerrar procesos del sistema ni 'limpiadores'. Marnitor permite cerrar programas (sección Programas), \
-             elegir cuáles arrancan con Windows (sección Inicio) y borrar temporales (Ajustes). No inventes datos que no estén acá.\n\
+             elegir cuáles arrancan con Windows (sección Inicio) y liberar espacio en disco: temporales, papelera \
+             (sección Almacenamiento). No inventes datos que no estén acá.\n\
              Estado actual:\nCPU: {:.0}% de uso (temperatura: {})\n\
              RAM: {:.1} de {:.1} GB usados ({:.0}%)\n",
             self.cpu,
@@ -181,8 +201,14 @@ impl App {
             s += &format!("Batería: {}% ({ac}{wear})\n", b.percent);
         }
         s += "Programas que más memoria usan:\n";
-        for p in self.top.iter().take(5) {
+        for p in self.procs.by_ram.iter().take(5) {
             s += &format!("- {}: {:.0} MB\n", p.name, p.bytes as f64 / 1048576.0);
+        }
+        if self.proc_meter.fresh {
+            s += "Programas que más CPU usan (% del total):\n";
+            for p in self.procs.by_cpu.iter().take(5).filter(|p| p.cpu >= 0.5) {
+                s += &format!("- {}: {:.0}%\n", p.name, p.cpu);
+            }
         }
         s
     }
@@ -262,7 +288,16 @@ unsafe fn go(hwnd: HWND, page: Page) {
     });
     sync_controls();
     SetFocus(if page == Page::Assistant { input as HWND } else { hwnd });
+    if page == Page::Storage {
+        scan_storage(hwnd);
+    }
     redraw(hwnd);
+}
+
+/// Calcula en otro hilo lo que ocupa cada cosa de la sección Almacenamiento.
+unsafe fn scan_storage(hwnd: HWND) {
+    let Some(admin) = with(|a| (!std::mem::replace(&mut a.scanning, true)).then_some(a.admin)) else { return };
+    background(hwnd, WM_STORAGE_DONE, move || extras::storage(admin));
 }
 
 unsafe fn perform(hwnd: HWND, action: Action) {
@@ -279,7 +314,18 @@ unsafe fn perform(hwnd: HWND, action: Action) {
         Action::ToggleStartup(i) => toggle_startup(hwnd, i),
         Action::Autostart => toggle_autostart(hwnd),
         Action::Elevate => restart_as_admin(hwnd),
-        Action::Clean => clean_temp(hwnd),
+        Action::ShowPrograms(by_cpu) => {
+            with(|a| a.by_cpu = by_cpu);
+            go(hwnd, Page::Programs);
+        }
+        Action::Clean(folder) => clean_temp(hwnd, folder),
+        Action::EmptyBin => empty_bin(hwnd),
+        Action::Open(target) => sys::open(target),
+        Action::OpenDownloads => {
+            if let Some(d) = extras::downloads_dir() {
+                sys::open(&d.to_string_lossy());
+            }
+        }
         Action::Quit => {
             DestroyWindow(hwnd);
         }
@@ -442,14 +488,38 @@ unsafe fn toggle_autostart(hwnd: HWND) {
     redraw(hwnd);
 }
 
-unsafe fn clean_temp(hwnd: HWND) {
-    let Some(dir) = extras::temp_dir() else { return };
+unsafe fn clean_temp(hwnd: HWND, folder: extras::Folder) {
+    let Some(dir) = folder.path() else { return };
     if with(|a| std::mem::replace(&mut a.cleaning, true)) {
         return;
     }
     with(|a| a.say("Buscando temporales…"));
     redraw(hwnd);
-    background(hwnd, WM_SCAN_DONE, move || extras::clean(&dir, false));
+    background(hwnd, WM_SCAN_DONE, move || {
+        let (count, bytes) = extras::clean(&dir, false);
+        (dir, count, bytes)
+    });
+}
+
+unsafe fn empty_bin(hwnd: HWND) {
+    let Some((items, bytes)) = extras::recycle_bin().filter(|b| b.0 > 0) else {
+        with(|a| a.say("La papelera ya está vacía."));
+        redraw(hwnd);
+        return;
+    };
+    if with(|a| a.cleaning) {
+        return;
+    }
+    let question = format!("¿Vaciar la papelera? Se borran {items} elementos ({}) para siempre.", views::size(bytes));
+    if !confirm(hwnd, &question) {
+        return;
+    }
+    with(|a| {
+        a.cleaning = true;
+        a.say("Vaciando la papelera…");
+    });
+    redraw(hwnd);
+    background(hwnd, WM_BIN_DONE, move || (extras::empty_recycle_bin(), bytes));
 }
 
 unsafe fn show(hwnd: HWND) {
@@ -678,11 +748,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             redraw(hwnd);
         }
         WM_SCAN_DONE => {
-            let (count, bytes) = *Box::from_raw(lp as *mut (u32, u64));
+            let (dir, count, bytes) = *Box::from_raw(lp as *mut (std::path::PathBuf, u32, u64));
             let mb = bytes as f64 / 1048576.0;
-            let dir = extras::temp_dir().filter(|_| count > 0);
+            let dir = Some(dir).filter(|_| count > 0);
             let question = |d: &std::path::Path| {
-                format!("Se van a borrar {count} archivos temporales ({mb:.0} MB) sin cambios hace más de un día, en:\n{}\n\nNo van a la papelera. ¿Continuar?", d.display())
+                format!("Se van a borrar {count} archivos temporales ({mb:.0} MB) sin cambios hace más de un día, en:\n{}\n\nNo van a la papelera. Los que estén en uso se saltean. ¿Continuar?", d.display())
             };
             match dir {
                 Some(d) if confirm(hwnd, &question(&d)) => {
@@ -702,6 +772,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.cleaning = false;
                 a.say(format!("Borrados {count} archivos ({:.0} MB).", bytes as f64 / 1048576.0));
                 a.disk = extras::disk();
+            });
+            scan_storage(hwnd);
+            redraw(hwnd);
+        }
+        WM_BIN_DONE => {
+            let (ok, bytes) = *Box::from_raw(lp as *mut (bool, u64));
+            with(|a| {
+                a.cleaning = false;
+                a.say(if ok { format!("Papelera vacía: {} liberados.", views::size(bytes)) } else { "No se pudo vaciar la papelera.".into() });
+                a.disk = extras::disk();
+            });
+            scan_storage(hwnd);
+            redraw(hwnd);
+        }
+        WM_STORAGE_DONE => {
+            let storage = *Box::from_raw(lp as *mut extras::Storage);
+            with(|a| {
+                a.scanning = false;
+                a.storage = Some(storage);
             });
             redraw(hwnd);
         }

@@ -14,7 +14,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
 };
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO};
 use windows_sys::Win32::System::Threading::*;
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -37,14 +37,13 @@ pub struct CpuMeter {
 impl CpuMeter {
     /// Porcentaje de uso desde la llamada anterior.
     pub fn sample(&mut self) -> f32 {
-        let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
         let (idle, total) = unsafe {
             let (mut i, mut k, mut u): (FILETIME, FILETIME, FILETIME) = (zeroed(), zeroed(), zeroed());
             if GetSystemTimes(&mut i, &mut k, &mut u) == 0 {
                 return 0.0;
             }
             // el tiempo de kernel ya incluye el tiempo inactivo
-            (ft(i), ft(k) + ft(u))
+            (filetime(i), filetime(k) + filetime(u))
         };
         let (di, dt) = (idle.saturating_sub(self.idle), total.saturating_sub(self.total));
         self.idle = idle;
@@ -112,34 +111,104 @@ pub fn for_each_process(mut f: impl FnMut(u32, u32, String)) {
 pub struct Program {
     pub name: String,
     pub bytes: u64,
+    /// porcentaje de toda la CPU desde la medición anterior
+    pub cpu: f32,
     /// false en componentes de Windows: no se ofrece cerrarlos
     pub closable: bool,
 }
 
-/// Programas que más memoria usan, sumando todos sus procesos.
-pub fn top_processes(n: usize) -> Vec<Program> {
-    let mut map: HashMap<String, (u64, u32)> = HashMap::new();
-    for_each_process(|pid, _, name| unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if h.is_null() {
-            return;
-        }
-        let mut c: PROCESS_MEMORY_COUNTERS = zeroed();
-        if K32GetProcessMemoryInfo(h, &mut c, size_of::<PROCESS_MEMORY_COUNTERS>() as u32) != 0 {
-            let e = map.entry(name).or_insert((0, pid));
+/// Los programas que más memoria y más CPU usan, sumando todos sus procesos.
+#[derive(Default)]
+pub struct Programs {
+    pub by_ram: Vec<Program>,
+    pub by_cpu: Vec<Program>,
+}
+
+fn filetime(f: FILETIME) -> u64 {
+    ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
+}
+
+/// Mide memoria y CPU de cada programa. La CPU sale de comparar el tiempo de
+/// procesador de cada proceso con el de la medición anterior.
+#[derive(Default)]
+pub struct ProcMeter {
+    prev: HashMap<u32, u64>,
+    last: Option<std::time::Instant>,
+    /// false si la medición anterior falta o es vieja: el % de CPU todavía no sirve
+    pub fresh: bool,
+}
+
+impl ProcMeter {
+    pub fn sample(&mut self, n: usize) -> Programs {
+        let now = std::time::Instant::now();
+        let elapsed = self.last.map(|t| now - t);
+        self.last = Some(now);
+        self.fresh = elapsed.is_some_and(|e| e.as_secs() <= 12);
+        // tiempo disponible en unidades de 100 ns, sumando todos los núcleos
+        let cores = unsafe {
+            let mut si: SYSTEM_INFO = zeroed();
+            GetSystemInfo(&mut si);
+            si.dwNumberOfProcessors.max(1)
+        };
+        let span = elapsed.map_or(0.0, |e| e.as_nanos() as f64 / 100.0) * cores as f64;
+
+        let prev = &self.prev;
+        let mut times = HashMap::with_capacity(prev.len());
+        // nombre -> (memoria, tiempo de CPU en el intervalo, un pid)
+        let mut map: HashMap<String, (u64, u64, u32)> = HashMap::new();
+        for_each_process(|pid, _, name| unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return;
+            }
+            let mut c: PROCESS_MEMORY_COUNTERS = zeroed();
+            let mem_ok = K32GetProcessMemoryInfo(h, &mut c, size_of::<PROCESS_MEMORY_COUNTERS>() as u32) != 0;
+            let (mut a, mut b, mut k, mut u): (FILETIME, FILETIME, FILETIME, FILETIME) = (zeroed(), zeroed(), zeroed(), zeroed());
+            let cpu_time = if GetProcessTimes(h, &mut a, &mut b, &mut k, &mut u) != 0 { filetime(k) + filetime(u) } else { 0 };
+            CloseHandle(h);
+            if !mem_ok {
+                return;
+            }
+            // un proceso nuevo no tiene con qué compararse: cuenta desde la próxima
+            let delta = prev.get(&pid).map_or(0, |&p| cpu_time.saturating_sub(p));
+            times.insert(pid, cpu_time);
+            let e = map.entry(name).or_insert((0, 0, pid));
             e.0 += c.WorkingSetSize as u64;
-        }
-        CloseHandle(h);
-    });
-    let mut v: Vec<_> = map.into_iter().collect();
-    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
-    v.truncate(n);
-    v.into_iter()
-        .map(|(name, (bytes, pid))| {
-            let closable = crate::apps::closable(pid, &name);
-            Program { name, bytes, closable }
-        })
-        .collect()
+            e.1 += delta;
+        });
+        self.prev = times;
+
+        let fresh = self.fresh && span > 0.0;
+        let mut all: Vec<(String, u64, f32, u32)> = map
+            .into_iter()
+            .map(|(name, (bytes, t, pid))| {
+                let cpu = if fresh { (t as f64 * 100.0 / span).min(100.0) as f32 } else { 0.0 };
+                (name, bytes, cpu, pid)
+            })
+            .collect();
+        let program = |(name, bytes, cpu, pid): &(String, u64, f32, u32)| Program {
+            closable: crate::apps::closable(*pid, name),
+            name: name.clone(),
+            bytes: *bytes,
+            cpu: *cpu,
+        };
+        all.sort_by(|a, b| b.1.cmp(&a.1));
+        let by_ram = all.iter().take(n).map(program).collect();
+        all.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let by_cpu = all.iter().take(n).map(program).collect();
+        Programs { by_ram, by_cpu }
+    }
+}
+
+/// Abre una carpeta o una dirección como lo haría el Explorador.
+pub fn open(target: &str) {
+    unsafe {
+        // shell32 se carga recién acá
+        let Some(f) = dll_fn("shell32.dll", b"ShellExecuteW\0") else { return };
+        type Exec = unsafe extern "system" fn(*mut c_void, *const u16, *const u16, *const u16, *const u16, i32) -> isize;
+        let exec: Exec = std::mem::transmute(f);
+        exec(std::ptr::null_mut(), wide("open").as_ptr(), wide(target).as_ptr(), std::ptr::null(), std::ptr::null(), 1);
+    }
 }
 // ---------- Liberar RAM ----------
 
