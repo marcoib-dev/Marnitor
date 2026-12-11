@@ -1,0 +1,1 @@
+﻿IntelMSR.bin: modulo de PawnIO.Modules 0.2.12 (https://github.com/namazso/PawnIO.Modules), licencia LGPL-2.1-or-later (ver COPYING).
